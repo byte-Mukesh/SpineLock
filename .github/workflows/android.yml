@@ -1,4 +1,4 @@
-﻿name: Build SpineLock APK
+name: Build SpineLock APK
 
 on:
   workflow_dispatch:
