@@ -35,6 +35,7 @@ import kotlin.math.sqrt
 
 enum class PostureState {
     CALIBRATE,
+    SNOOZED,
     ALIGNED,
     DRIFTING,
     SLOUCHING
@@ -62,7 +63,13 @@ fun SpineLockScreen() {
     var driftSeconds by remember { mutableIntStateOf(0) }
     var sensitivityDeg by remember { mutableFloatStateOf(12f) }
 
-    // Listen to the device accelerometer
+    // Session metrics & snooze state
+    var sessionSeconds by remember { mutableIntStateOf(0) }
+    var alignedSeconds by remember { mutableIntStateOf(0) }
+    var slouchEvents by remember { mutableIntStateOf(0) }
+    var snoozeRemainingSeconds by remember { mutableIntStateOf(0) }
+    var countedCurrentSlouch by remember { mutableStateOf(false) }
+
     DisposableEffect(Unit) {
         val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
         val accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -74,12 +81,10 @@ fun SpineLockScreen() {
                 val y = event.values[1]
                 val z = event.values[2]
 
-                // Calculate pitch angle in degrees
                 val pitch = Math.toDegrees(
                     atan2(y.toDouble(), sqrt((x * x + z * z).toDouble()))
                 ).toFloat()
 
-                // Low-pass filter to smooth out hand jitter
                 smoothedPitch = smoothedPitch * 0.85f + pitch * 0.15f
                 currentPitch = smoothedPitch
             }
@@ -100,22 +105,40 @@ fun SpineLockScreen() {
 
     val postureState = when {
         !isMonitoring || baselinePitch == null -> PostureState.CALIBRATE
+        snoozeRemainingSeconds > 0 -> PostureState.SNOOZED
         delta < sensitivityDeg -> PostureState.ALIGNED
         driftSeconds < 4 -> PostureState.DRIFTING
         else -> PostureState.SLOUCHING
     }
 
-    // Timer & haptic alert loop
-    LaunchedEffect(isMonitoring, delta, sensitivityDeg) {
+    // Core 1-second session, snooze, and escalating alert loop
+    LaunchedEffect(isMonitoring, baselinePitch, sensitivityDeg) {
         while (isMonitoring && baselinePitch != null) {
-            if (delta >= sensitivityDeg) {
+            sessionSeconds += 1
+
+            if (snoozeRemainingSeconds > 0) {
+                snoozeRemainingSeconds -= 1
+                driftSeconds = 0
+                countedCurrentSlouch = false
+            } else if (delta >= sensitivityDeg) {
                 driftSeconds += 1
-                if (driftSeconds == 2 || driftSeconds >= 4) {
-                    triggerHaptic(context)
+                if (driftSeconds == 2) {
+                    triggerHaptic(context, durationMs = 120, amplitude = 140)
+                } else if (driftSeconds >= 4) {
+                    if (!countedCurrentSlouch) {
+                        slouchEvents += 1
+                        countedCurrentSlouch = true
+                    }
+                    if (driftSeconds % 3 == 1) {
+                        triggerHaptic(context, durationMs = 280, amplitude = 255)
+                    }
                 }
             } else {
+                alignedSeconds += 1
                 driftSeconds = 0
+                countedCurrentSlouch = false
             }
+
             delay(1000L)
         }
     }
@@ -123,6 +146,7 @@ fun SpineLockScreen() {
     val borderColor by animateColorAsState(
         targetValue = when (postureState) {
             PostureState.CALIBRATE -> Color(0xFF334155)
+            PostureState.SNOOZED -> Color(0xFF38BDF8)
             PostureState.ALIGNED -> Color(0xFF22C55E)
             PostureState.DRIFTING -> Color(0xFFF59E0B)
             PostureState.SLOUCHING -> Color(0xFFEF4444)
@@ -131,9 +155,15 @@ fun SpineLockScreen() {
     )
 
     val overlayAlpha by animateFloatAsState(
-        targetValue = if (postureState == PostureState.SLOUCHING) 0.72f else 0f,
+        targetValue = if (postureState == PostureState.SLOUCHING) 0.80f else 0f,
         label = "overlayAlpha"
     )
+
+    val alignmentScore = if (sessionSeconds > 0) {
+        ((alignedSeconds.toFloat() / sessionSeconds.toFloat()) * 100f).toInt()
+    } else {
+        100
+    }
 
     Box(
         modifier = Modifier
@@ -147,23 +177,23 @@ fun SpineLockScreen() {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(24.dp),
+                .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Header
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(16.dp))
                 Text(
                     text = "SpineLock",
                     fontSize = 30.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 Text(
                     text = when (postureState) {
                         PostureState.CALIBRATE -> "Sit upright & tap Calibrate"
+                        PostureState.SNOOZED -> "Snoozed (${formatDuration(snoozeRemainingSeconds)})"
                         PostureState.ALIGNED -> "Good Posture"
                         PostureState.DRIFTING -> "Drifting... straighten up"
                         PostureState.SLOUCHING -> "Slouch Detected!"
@@ -174,14 +204,14 @@ fun SpineLockScreen() {
                 )
             }
 
-            // Live Angle Card
+            // Live Angle & Threshold Card
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
                 shape = RoundedCornerShape(20.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
-                    modifier = Modifier.padding(24.dp),
+                    modifier = Modifier.padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
@@ -195,7 +225,7 @@ fun SpineLockScreen() {
                         fontSize = 14.sp,
                         color = Color(0xFF94A3B8)
                     )
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         text = "Current: ${"%.1f".format(currentPitch)}°  |  Baseline: ${
                             baselinePitch?.let { "${"%.1f".format(it)}°" } ?: "--"
@@ -203,7 +233,7 @@ fun SpineLockScreen() {
                         fontSize = 13.sp,
                         color = Color(0xFFCBD5E1)
                     )
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(14.dp))
                     Text(
                         text = "Threshold: ${sensitivityDeg.toInt()}°",
                         fontSize = 13.sp,
@@ -217,20 +247,44 @@ fun SpineLockScreen() {
                 }
             }
 
-            // Action Buttons
+            // Session Metrics Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MetricTile(
+                    label = "Session",
+                    value = formatDuration(sessionSeconds),
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    label = "Aligned",
+                    value = "$alignmentScore%",
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    label = "Slouches",
+                    value = slouchEvents.toString(),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            // Controls
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Button(
                     onClick = {
                         baselinePitch = currentPitch
                         driftSeconds = 0
+                        snoozeRemainingSeconds = 0
+                        countedCurrentSlouch = false
                         isMonitoring = true
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp),
+                        .height(52.dp),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Text(
@@ -239,53 +293,140 @@ fun SpineLockScreen() {
                         fontWeight = FontWeight.SemiBold
                     )
                 }
-                Spacer(Modifier.height(12.dp))
-                OutlinedButton(
-                    onClick = {
-                        isMonitoring = false
-                        driftSeconds = 0
-                    },
-                    enabled = isMonitoring,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp),
-                    shape = RoundedCornerShape(14.dp)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Pause Monitoring")
+                    OutlinedButton(
+                        onClick = {
+                            snoozeRemainingSeconds = 300
+                            driftSeconds = 0
+                            countedCurrentSlouch = false
+                        },
+                        enabled = isMonitoring,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("Snooze 5m")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            isMonitoring = false
+                            driftSeconds = 0
+                            snoozeRemainingSeconds = 0
+                        },
+                        enabled = isMonitoring,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("Pause")
+                    }
                 }
-                Spacer(Modifier.height(16.dp))
+
+                TextButton(
+                    onClick = {
+                        sessionSeconds = 0
+                        alignedSeconds = 0
+                        slouchEvents = 0
+                        driftSeconds = 0
+                        snoozeRemainingSeconds = 0
+                        countedCurrentSlouch = false
+                    },
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Text("Reset Stats", color = Color(0xFF94A3B8))
+                }
             }
         }
 
-        // Frosted-style alert overlay when slouching persists
+        // Frosted-style alert overlay with quick recalibrate & snooze actions
         if (overlayAlpha > 0f) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .alpha(overlayAlpha)
-                    .background(Color(0xFF020617)),
+                    .background(Color(0xFF020617))
+                    .padding(28.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
                         text = "Sit Up Straight",
-                        fontSize = 28.sp,
+                        fontSize = 30.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "Return to your calibrated angle to clear",
+                        text = "Drift is ${"%.1f".format(delta)}° (limit ${sensitivityDeg.toInt()}°)",
                         fontSize = 15.sp,
                         color = Color(0xFFCBD5E1)
                     )
+                    Spacer(Modifier.height(24.dp))
+                    Button(
+                        onClick = {
+                            baselinePitch = currentPitch
+                            driftSeconds = 0
+                            countedCurrentSlouch = false
+                        }
+                    ) {
+                        Text("Recalibrate Here")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            snoozeRemainingSeconds = 300
+                            driftSeconds = 0
+                            countedCurrentSlouch = false
+                        }
+                    ) {
+                        Text("Snooze 5 Min")
+                    }
                 }
             }
         }
     }
 }
 
-private fun triggerHaptic(context: Context) {
+@Composable
+private fun MetricTile(label: String, value: String, modifier: Modifier = Modifier) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = value,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White
+            )
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                color = Color(0xFF94A3B8)
+            )
+        }
+    }
+}
+
+private fun formatDuration(totalSeconds: Int): String {
+    val mins = totalSeconds / 60
+    val secs = totalSeconds % 60
+    return "%02d:%02d".format(mins, secs)
+}
+
+private fun triggerHaptic(context: Context, durationMs: Long, amplitude: Int) {
     val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
         manager.defaultVibrator
@@ -295,9 +436,9 @@ private fun triggerHaptic(context: Context) {
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        vibrator.vibrate(VibrationEffect.createOneShot(150, VibrationEffect.DEFAULT_AMPLITUDE))
+        vibrator.vibrate(VibrationEffect.createOneShot(durationMs, amplitude))
     } else {
         @Suppress("DEPRECATION")
-        vibrator.vibrate(150)
+        vibrator.vibrate(durationMs)
     }
 }
